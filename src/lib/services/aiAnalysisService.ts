@@ -8,7 +8,7 @@ import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import type { DigitalAudit } from "@prisma/client";
 
-const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
+const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-6";
 
 // Catálogo real de servicios de Axentia (ver src/components/sections/Services.tsx)
 // — la IA solo puede recomendar de acá, nunca inventar servicios que no ofrecemos.
@@ -119,9 +119,10 @@ Generá el análisis comercial en el formato pedido.`;
 
   let response;
   try {
-    response = await client.messages.parse({
+    response = await client.messages.create({
       model: MODEL,
-      max_tokens: 2048,
+      // El razonamiento del modelo también cuenta dentro de este límite.
+      max_tokens: 4096,
       system: SYSTEM_PROMPT,
       messages: [{ role: "user", content: userMessage }],
       output_config: { format: zodOutputFormat(AIAnalysisSchema) },
@@ -147,9 +148,37 @@ Generá el análisis comercial en el formato pedido.`;
     throw new AIAnalysisError("Error interno al generar el análisis de IA.", 500);
   }
 
-  if (!response.parsed_output) {
-    throw new AIAnalysisError("La IA no devolvió una salida válida según el esquema esperado.", 502);
+  return parseAnalysis(response);
+}
+
+// Solo se acepta una respuesta completa y que cumpla el esquema.
+function parseAnalysis(response: Anthropic.Message): AIAnalysisResult {
+  // Como string: la versión instalada del SDK no declara todos los motivos.
+  const stopReason: string | null = response.stop_reason;
+
+  if (stopReason === "refusal") {
+    throw new AIAnalysisError("La IA no quiso generar el análisis de este lead. Revisá sus datos.", 502);
+  }
+  if (stopReason === "max_tokens") {
+    throw new AIAnalysisError("La respuesta de la IA quedó cortada. Probá de nuevo.", 502);
+  }
+  if (stopReason === "schema_enforcement_failed") {
+    throw new AIAnalysisError("La IA no respetó el formato pedido. Probá de nuevo.", 502);
   }
 
-  return response.parsed_output;
+  // La respuesta puede empezar con bloques de razonamiento: se busca por tipo.
+  const text = response.content.find((block) => block.type === "text")?.text;
+  let json: unknown;
+  try {
+    json = JSON.parse(text ?? "");
+  } catch {
+    json = null;
+  }
+
+  const result = AIAnalysisSchema.safeParse(json);
+  if (!result.success) {
+    console.error("Salida de IA fuera de esquema. stop_reason:", stopReason);
+    throw new AIAnalysisError("La IA no devolvió una salida válida. Probá de nuevo.", 502);
+  }
+  return result.data;
 }
